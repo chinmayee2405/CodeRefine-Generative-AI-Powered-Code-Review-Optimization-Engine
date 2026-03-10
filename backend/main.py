@@ -105,17 +105,26 @@ def analyze_complexity(code: str) -> list[dict]:
 
 
 def ask_llm(prompt: str) -> str:
-    try:
-        chat = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
-            max_tokens=2048,
-        )
-        return chat.choices[0].message.content
-    except Exception as e:
-        logging.exception("LLM request failed")
-        return f"LLM error: {e}"
+    import time
+    for attempt in range(3):
+        try:
+            chat = client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2,
+                max_tokens=1024,
+            )
+            return chat.choices[0].message.content
+        except Exception as e:
+            err = str(e)
+            if "429" in err and attempt < 2:
+                wait = 10 * (attempt + 1)
+                logging.warning(f"Rate limited, retrying in {wait}s...")
+                time.sleep(wait)
+                continue
+            logging.exception("LLM request failed")
+            return f"LLM error: {e}"
+    return "LLM error: rate limit exceeded after retries."
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
@@ -242,3 +251,72 @@ def complexity_analysis(request: CodeRequest):
         f"Code:\n```\n{request.code}\n```"
     )
     return {"complexity": complexity, "explanation": ask_llm(prompt)}
+
+
+@app.post("/fix-code")
+def fix_code(request: CodeRequest):
+    prompt = (
+        f"You are an expert {request.language} developer.\n\n"
+        "Your task is to fix ALL bugs, errors, and issues in the code below.\n\n"
+        "Rules:\n"
+        "1. Return the fully corrected code inside a ```code block\n"
+        "2. After the code block, write a short section titled 'Changes Made:' listing what you fixed\n"
+        "3. Do not explain what is wrong — only explain what you changed\n"
+        "4. Keep the original logic and structure unless it is itself the bug\n\n"
+        f"Code:\n```\n{request.code}\n```"
+    )
+    raw = ask_llm(prompt)
+
+    # Extract code block from response
+    import re
+    code_match = re.search(r"```(?:\w+)?\n(.*?)```", raw, re.DOTALL)
+    fixed_code = code_match.group(1).strip() if code_match else raw
+
+    # Extract explanation after code block
+    explanation = ""
+    if code_match:
+        after = raw[code_match.end():].strip()
+        explanation = after if after else ""
+
+    return {
+        "fixed_code": fixed_code,
+        "explanation": explanation,
+    }
+
+
+@app.post("/run-code")
+def run_code(request: CodeRequest):
+    import subprocess, tempfile, os, sys
+
+    if request.language != "python":
+        return {
+            "output": "",
+            "error": f"Code execution is only supported for Python currently. '{request.language}' cannot be run on the server."
+        }
+
+    with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False, encoding="utf-8") as f:
+        f.write(request.code)
+        tmp_path = f.name
+
+    try:
+        result = subprocess.run(
+            [sys.executable, tmp_path],   # sys.executable finds the correct Python on Windows
+            capture_output=True,
+            text=True,
+            timeout=10,
+            encoding="utf-8",
+            errors="replace",
+        )
+        return {
+            "output": result.stdout[:5000] if result.stdout else "",
+            "error":  result.stderr[:2000] if result.stderr else "",
+        }
+    except subprocess.TimeoutExpired:
+        return {"output": "", "error": "Execution timed out after 10 seconds."}
+    except Exception as e:
+        return {"output": "", "error": str(e)}
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
